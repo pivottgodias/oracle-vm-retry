@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Retry Always Free A1.Flex VM creation. Identifiers come from env/secrets only."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+import oci
+from oci.core import ComputeClient, VirtualNetworkClient
+from oci.core.models import (
+    CreateVnicDetails,
+    InstanceSourceViaImageDetails,
+    LaunchInstanceDetails,
+    LaunchInstanceShapeConfigDetails,
+)
+from oci.exceptions import ServiceError
+from oci.pagination import list_call_get_all_results
+
+SHAPE = "VM.Standard.A1.Flex"
+DISPLAY_NAME = "vm-thomaz"
+OCPUS = 4
+MEMORY_GB = 24
+BOOT_GB = 100
+ALLOWED_SHAPE = "VM.Standard.A1.Flex"
+
+REQUIRED = (
+    "OCI_USER_OCID",
+    "OCI_FINGERPRINT",
+    "OCI_TENANCY_OCID",
+    "OCI_REGION",
+    "OCI_API_KEY",
+    "OCI_SSH_PUBLIC_KEY",
+    "OCI_AD",
+    "OCI_SUBNET_OCID",
+    "OCI_IMAGE_OCID",
+    "GROKBOT_WEBHOOK_URL",
+    "GROKBOT_WEBHOOK_SECRET",
+)
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def require_env() -> None:
+    missing = [name for name in REQUIRED if not os.environ.get(name, "").strip()]
+    if missing:
+        log("Missing required secrets: " + ", ".join(missing))
+        sys.exit(1)
+    if SHAPE != ALLOWED_SHAPE:
+        log("Refusing to run: shape is not the Always Free A1 Flex shape.")
+        sys.exit(1)
+
+
+def write_oci_config(tmpdir: Path) -> dict:
+    key_path = tmpdir / "key.pem"
+    key_path.write_text(os.environ["OCI_API_KEY"].replace("\r\n", "\n").strip() + "\n")
+    key_path.chmod(0o600)
+    config_path = tmpdir / "config"
+    config_path.write_text(
+        "[DEFAULT]\n"
+        f"user={os.environ['OCI_USER_OCID'].strip()}\n"
+        f"fingerprint={os.environ['OCI_FINGERPRINT'].strip()}\n"
+        f"key_file={key_path}\n"
+        f"tenancy={os.environ['OCI_TENANCY_OCID'].strip()}\n"
+        f"region={os.environ['OCI_REGION'].strip()}\n"
+    )
+    config_path.chmod(0o600)
+    return oci.config.from_file(str(config_path), "DEFAULT")
+
+
+def is_retryable(status: int | None, code: str | None, message: str | None) -> bool:
+    text = f"{code or ''} {message or ''}"
+    if status in (429, 500):
+        return True
+    lowered = text.lower()
+    if "out of host capacity" in lowered or "out of capacity" in lowered or "host capacity" in lowered:
+        return True
+    if code in ("TooManyRequests",) or "too many requests" in lowered:
+        return True
+    return False
+
+
+def should_post_error() -> bool:
+    event = os.environ.get("GITHUB_EVENT_NAME", "")
+    minute = datetime.now(timezone.utc).minute
+    return minute < 5 or event == "workflow_dispatch"
+
+
+def post_webhook(payload: dict) -> bool:
+    url = os.environ["GROKBOT_WEBHOOK_URL"].strip()
+    token = os.environ["GROKBOT_WEBHOOK_SECRET"].strip()
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "oracle-vm-retry",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            log(f"webhook POST status={resp.status}")
+            return 200 <= resp.status < 300
+    except urllib.error.HTTPError as exc:
+        log(f"webhook POST failed status={exc.code}")
+        return False
+    except Exception:
+        log("webhook POST failed (network or timeout)")
+        return False
+
+
+def disable_workflow() -> bool:
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if not token or not repo:
+        log("Cannot disable workflow: missing GITHUB_TOKEN or GITHUB_REPOSITORY")
+        return False
+    url = f"https://api.github.com/repos/{repo}/actions/workflows/retry.yml/disable"
+    req = urllib.request.Request(
+        url,
+        data=b"",
+        method="PUT",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "oracle-vm-retry",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            log(f"workflow disable status={resp.status}")
+            return resp.status in (200, 204)
+    except urllib.error.HTTPError as exc:
+        log(f"workflow disable failed status={exc.code}")
+        return False
+    except Exception:
+        log("workflow disable failed (network or timeout)")
+        return False
+
+
+def finish_success(instance_id: str, public_ip: str | None, created_at: str | None) -> None:
+    payload = {
+        "event": "vm_created",
+        "instance_id": instance_id,
+        "public_ip": public_ip,
+        "created_at": created_at,
+        "run_url": os.environ.get("GITHUB_RUN_URL") or None,
+    }
+    if not post_webhook(payload):
+        log("Webhook failed; leaving workflow enabled so the next run can retry notify.")
+        sys.exit(1)
+    if not disable_workflow():
+        log("Notify succeeded but disable failed; leaving a failed job so this is visible.")
+        sys.exit(1)
+    log("Done: notification sent and workflow disabled.")
+    sys.exit(0)
+
+
+def maybe_error(summary: str, fail: bool = True) -> None:
+    log(f"ERROR {summary}")
+    if should_post_error():
+        post_webhook({"event": "error", "summary": summary})
+    if fail:
+        sys.exit(1)
+    sys.exit(0)
+
+
+def list_existing(compute: ComputeClient, tenancy: str):
+    result = list_call_get_all_results(
+        compute.list_instances,
+        compartment_id=tenancy,
+        display_name=DISPLAY_NAME,
+    )
+    return [inst for inst in result.data if inst.lifecycle_state != "TERMINATED"]
+
+
+def wait_until_running(compute: ComputeClient, instance_id: str):
+    created_at = None
+    for attempt in range(1, 91):
+        try:
+            inst = compute.get_instance(instance_id).data
+        except ServiceError as exc:
+            log(f"WARN get instance failed try={attempt} status={exc.status} code={exc.code}")
+            time.sleep(10)
+            continue
+        created_at = inst.time_created.isoformat() if inst.time_created else created_at
+        state = inst.lifecycle_state
+        log(f"lifecycle-state={state}")
+        if state == "RUNNING":
+            return inst, created_at
+        if state in ("TERMINATED", "TERMINATING"):
+            raise RuntimeError(f"Instance entered {state} while waiting to become RUNNING")
+        time.sleep(10)
+    raise RuntimeError("Timed out waiting for instance to become RUNNING")
+
+
+def get_public_ip(compute: ComputeClient, vnet: VirtualNetworkClient, tenancy: str, instance_id: str) -> str | None:
+    for attempt in range(1, 31):
+        try:
+            attachments = list_call_get_all_results(
+                compute.list_vnic_attachments,
+                compartment_id=tenancy,
+                instance_id=instance_id,
+            )
+            for att in attachments.data:
+                if not att.vnic_id:
+                    continue
+                vnic = vnet.get_vnic(att.vnic_id).data
+                if vnic.public_ip:
+                    return vnic.public_ip
+        except ServiceError as exc:
+            log(f"WARN list vnics failed try={attempt} status={exc.status} code={exc.code}")
+        time.sleep(5)
+    return None
+
+
+def handle_existing_or_created(compute, vnet, tenancy, instance_id, how: str) -> None:
+    log(f"Waiting for instance to become RUNNING ({how})")
+    inst, created_at = wait_until_running(compute, instance_id)
+    public_ip = get_public_ip(compute, vnet, tenancy, instance_id)
+    if public_ip:
+        log("Instance is RUNNING and a public IP was assigned.")
+    else:
+        log("Instance is RUNNING but no public IP was available yet.")
+    finish_success(inst.id, public_ip, created_at)
+
+
+def launch(compute: ComputeClient, tenancy: str):
+    details = LaunchInstanceDetails(
+        compartment_id=tenancy,
+        availability_domain=os.environ["OCI_AD"].strip(),
+        display_name=DISPLAY_NAME,
+        shape=SHAPE,
+        shape_config=LaunchInstanceShapeConfigDetails(ocpus=float(OCPUS), memory_in_gbs=float(MEMORY_GB)),
+        source_details=InstanceSourceViaImageDetails(
+            image_id=os.environ["OCI_IMAGE_OCID"].strip(),
+            boot_volume_size_in_gbs=BOOT_GB,
+        ),
+        create_vnic_details=CreateVnicDetails(
+            subnet_id=os.environ["OCI_SUBNET_OCID"].strip(),
+            assign_public_ip=True,
+        ),
+        metadata={"ssh_authorized_keys": os.environ["OCI_SSH_PUBLIC_KEY"].strip()},
+    )
+    return compute.launch_instance(details).data
+
+
+def main() -> None:
+    require_env()
+    tenancy = os.environ["OCI_TENANCY_OCID"].strip()
+
+    with tempfile.TemporaryDirectory(prefix="oci-cfg-") as raw_tmp:
+        config = write_oci_config(Path(raw_tmp))
+        compute = ComputeClient(config)
+        vnet = VirtualNetworkClient(config)
+
+        log(f"Checking for an existing non-terminated instance named {DISPLAY_NAME}")
+        try:
+            existing = list_existing(compute, tenancy)
+        except ServiceError as exc:
+            if is_retryable(exc.status, exc.code, exc.message):
+                log("Retryable list error (capacity/limit); will try again later.")
+                sys.exit(0)
+            maybe_error(f"Failed to list instances: status={exc.status} code={exc.code}")
+            return
+
+        if existing:
+            inst = sorted(existing, key=lambda i: i.time_created or datetime.min.replace(tzinfo=timezone.utc))[0]
+            log("Found existing instance; will not create a duplicate.")
+            try:
+                handle_existing_or_created(compute, vnet, tenancy, inst.id, "existing")
+            except RuntimeError as exc:
+                maybe_error(str(exc))
+            return
+
+        log(f"No existing instance. Launching {DISPLAY_NAME} shape={SHAPE} ocpus={OCPUS} memoryInGBs={MEMORY_GB} boot={BOOT_GB}GB")
+        try:
+            inst = launch(compute, tenancy)
+        except ServiceError as exc:
+            if is_retryable(exc.status, exc.code, exc.message):
+                log("Retryable capacity/limit error; will try again later.")
+                sys.exit(0)
+            maybe_error(f"Launch failed: status={exc.status} code={exc.code}")
+            return
+        except Exception as exc:
+            maybe_error(f"Launch failed with unexpected error: {type(exc).__name__}")
+            return
+
+        log("Launch accepted.")
+        try:
+            handle_existing_or_created(compute, vnet, tenancy, inst.id, "created")
+        except RuntimeError as exc:
+            maybe_error(str(exc))
+
+
+if __name__ == "__main__":
+    main()
