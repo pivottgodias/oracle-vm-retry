@@ -2,7 +2,7 @@ name: Retry Always Free VM
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "*/5 * * * *"  # every 5 min
   workflow_dispatch:
 
 concurrency:
