@@ -89,10 +89,12 @@ def is_retryable(status: int | None, code: str | None, message: str | None) -> b
     return False
 
 
+_last_error_post_at = 0.0
+
+
 def should_post_error() -> bool:
-    event = os.environ.get("GITHUB_EVENT_NAME", "")
-    minute = datetime.now(timezone.utc).minute
-    return minute < 5 or event == "workflow_dispatch"
+    # At most once per hour, including across attempts in this long-running loop.
+    return (time.time() - _last_error_post_at) >= 3600
 
 
 def post_webhook(payload: dict) -> bool:
@@ -165,17 +167,25 @@ def finish_success(instance_id: str, public_ip: str | None, created_at: str | No
     if not disable_workflow():
         log("Notify succeeded but disable failed; leaving a failed job so this is visible.")
         sys.exit(1)
+    set_output("created", "true")
     log("Done: notification sent and workflow disabled.")
     sys.exit(0)
 
 
-def maybe_error(summary: str, fail: bool = True) -> None:
+def set_output(name: str, value: str) -> None:
+    output_path = os.environ.get("GITHUB_OUTPUT")
+    if not output_path:
+        return
+    with open(output_path, "a", encoding="utf-8") as handle:
+        handle.write(f"{name}={value}\n")
+
+
+def maybe_error(summary: str) -> None:
+    global _last_error_post_at
     log(f"ERROR {summary}")
     if should_post_error():
         post_webhook({"event": "error", "summary": summary})
-    if fail:
-        sys.exit(1)
-    sys.exit(0)
+        _last_error_post_at = time.time()
 
 
 def list_existing(compute: ComputeClient, tenancy: str):
@@ -258,52 +268,73 @@ def launch(compute: ComputeClient, tenancy: str):
     return compute.launch_instance(details).data
 
 
+def attempt_once(compute: ComputeClient, vnet: VirtualNetworkClient, tenancy: str) -> None:
+    """One list+launch cycle. Returns on retryable/soft failure. Exits on success."""
+    log(f"Checking for an existing non-terminated instance named {DISPLAY_NAME}")
+    try:
+        existing = list_existing(compute, tenancy)
+    except ServiceError as exc:
+        if is_retryable(exc.status, exc.code, exc.message):
+            log("Retryable list error (capacity/limit); will try again later.")
+            return
+        maybe_error(f"Failed to list instances: status={exc.status} code={exc.code}")
+        return
+
+    if existing:
+        inst = sorted(existing, key=lambda i: i.time_created or datetime.min.replace(tzinfo=timezone.utc))[0]
+        log("Found existing instance; will not create a duplicate.")
+        try:
+            handle_existing_or_created(compute, vnet, tenancy, inst.id, "existing")
+        except RuntimeError as exc:
+            maybe_error(str(exc))
+        return
+
+    log(f"No existing instance. Launching {DISPLAY_NAME} shape={SHAPE} ocpus={OCPUS} memoryInGBs={MEMORY_GB} boot={BOOT_GB}GB")
+    try:
+        inst = launch(compute, tenancy)
+    except ServiceError as exc:
+        if is_retryable(exc.status, exc.code, exc.message):
+            log("Retryable capacity/limit error; will try again later.")
+            return
+        maybe_error(f"Launch failed: status={exc.status} code={exc.code}")
+        return
+    except Exception as exc:
+        maybe_error(f"Launch failed with unexpected error: {type(exc).__name__}")
+        return
+
+    log("Launch accepted.")
+    try:
+        handle_existing_or_created(compute, vnet, tenancy, inst.id, "created")
+    except RuntimeError as exc:
+        maybe_error(str(exc))
+
+
 def main() -> None:
     require_env()
     tenancy = os.environ["OCI_TENANCY_OCID"].strip()
+    loop_seconds = int(os.environ.get("LOOP_SECONDS", "20400"))
+    sleep_seconds = int(os.environ.get("SLEEP_SECONDS", "300"))
+    started = time.monotonic()
 
     with tempfile.TemporaryDirectory(prefix="oci-cfg-") as raw_tmp:
         config = write_oci_config(Path(raw_tmp))
         compute = ComputeClient(config)
         vnet = VirtualNetworkClient(config)
 
-        log(f"Checking for an existing non-terminated instance named {DISPLAY_NAME}")
-        try:
-            existing = list_existing(compute, tenancy)
-        except ServiceError as exc:
-            if is_retryable(exc.status, exc.code, exc.message):
-                log("Retryable list error (capacity/limit); will try again later.")
+        attempt = 0
+        while True:
+            attempt += 1
+            elapsed = time.monotonic() - started
+            log(f"Attempt {attempt} (elapsed {int(elapsed)}s / {loop_seconds}s)")
+            attempt_once(compute, vnet, tenancy)
+
+            elapsed = time.monotonic() - started
+            remaining = loop_seconds - elapsed
+            if remaining <= sleep_seconds:
+                log(f"Loop window ended after {attempt} attempt(s); next run will be chained.")
                 sys.exit(0)
-            maybe_error(f"Failed to list instances: status={exc.status} code={exc.code}")
-            return
-
-        if existing:
-            inst = sorted(existing, key=lambda i: i.time_created or datetime.min.replace(tzinfo=timezone.utc))[0]
-            log("Found existing instance; will not create a duplicate.")
-            try:
-                handle_existing_or_created(compute, vnet, tenancy, inst.id, "existing")
-            except RuntimeError as exc:
-                maybe_error(str(exc))
-            return
-
-        log(f"No existing instance. Launching {DISPLAY_NAME} shape={SHAPE} ocpus={OCPUS} memoryInGBs={MEMORY_GB} boot={BOOT_GB}GB")
-        try:
-            inst = launch(compute, tenancy)
-        except ServiceError as exc:
-            if is_retryable(exc.status, exc.code, exc.message):
-                log("Retryable capacity/limit error; will try again later.")
-                sys.exit(0)
-            maybe_error(f"Launch failed: status={exc.status} code={exc.code}")
-            return
-        except Exception as exc:
-            maybe_error(f"Launch failed with unexpected error: {type(exc).__name__}")
-            return
-
-        log("Launch accepted.")
-        try:
-            handle_existing_or_created(compute, vnet, tenancy, inst.id, "created")
-        except RuntimeError as exc:
-            maybe_error(str(exc))
+            log(f"Sleeping {sleep_seconds}s before the next attempt")
+            time.sleep(sleep_seconds)
 
 
 if __name__ == "__main__":

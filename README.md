@@ -2,7 +2,7 @@
 
 Retries creating an Always Free ARM VM (`VM.Standard.A1.Flex`, 4 OCPU / 24 GB) when a cloud region is out of host capacity.
 
-The workflow runs every 5 minutes (and can be started manually). On success it notifies a webhook and disables itself so it stops.
+Each run loops for about 5 hours 40 minutes: one create attempt, a 5-minute sleep, then another attempt. Dependencies are installed once per run. When the window ends without a VM, the job dispatches the next run of this workflow on `main` so retries continue without depending on GitHub's `schedule` cron (kept only as a backup). On success it notifies a webhook, disables the workflow, and does not chain a further run. A concurrency group queues overlapping runs instead of cancelling them, and a run exits early if another is already in progress.
 
 All account identifiers and keys live in GitHub Actions secrets. Do not put credentials in this repository.
 
