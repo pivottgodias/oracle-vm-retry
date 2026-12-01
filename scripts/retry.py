@@ -25,11 +25,12 @@ from oci.exceptions import ServiceError
 from oci.pagination import list_call_get_all_results
 
 SHAPE = "VM.Standard.A1.Flex"
-DISPLAY_NAME = "vm-thomaz"
-OCPUS = 4
-MEMORY_GB = 24
-BOOT_GB = 100
 ALLOWED_SHAPE = "VM.Standard.A1.Flex"
+DISPLAY_NAME = "vm-thomaz"
+# Always Free A1 Flex only, descending. Never E2.Micro or any non-A1 shape.
+SIZE_STEPS = ((4, 24), (2, 12), (1, 6))
+BOOT_GB = 100
+SIZE_GAP_SECONDS = 15
 
 REQUIRED = (
     "OCI_USER_OCID",
@@ -55,8 +56,11 @@ def require_env() -> None:
     if missing:
         log("Missing required secrets: " + ", ".join(missing))
         sys.exit(1)
-    if SHAPE != ALLOWED_SHAPE:
+    if SHAPE != ALLOWED_SHAPE or not str(SHAPE).startswith("VM.Standard.A1."):
         log("Refusing to run: shape is not the Always Free A1 Flex shape.")
+        sys.exit(1)
+    if any(ocpus <= 0 or memory <= 0 or ocpus > 4 or memory > 24 for ocpus, memory in SIZE_STEPS):
+        log("Refusing to run: a configured size is outside the Always Free A1 Flex cap (4 OCPU / 24 GB).")
         sys.exit(1)
 
 
@@ -153,12 +157,25 @@ def disable_workflow() -> bool:
         return False
 
 
-def finish_success(instance_id: str, public_ip: str | None, created_at: str | None) -> None:
+def extract_shape_config(inst) -> dict:
+    cfg = getattr(inst, "shape_config", None)
+    ocpus = getattr(cfg, "ocpus", None) if cfg is not None else None
+    memory = getattr(cfg, "memory_in_gbs", None) if cfg is not None else None
+    return {"ocpus": ocpus, "memory_in_gbs": memory}
+
+
+def finish_success(
+    instance_id: str,
+    public_ip: str | None,
+    created_at: str | None,
+    shape_config: dict | None = None,
+) -> None:
     payload = {
         "event": "vm_created",
         "instance_id": instance_id,
         "public_ip": public_ip,
         "created_at": created_at,
+        "shape_config": shape_config,
         "run_url": os.environ.get("GITHUB_RUN_URL") or None,
     }
     if not post_webhook(payload):
@@ -245,16 +262,29 @@ def handle_existing_or_created(compute, vnet, tenancy, instance_id, how: str) ->
         log("Instance is RUNNING and a public IP was assigned.")
     else:
         log("Instance is RUNNING but no public IP was available yet.")
-    finish_success(inst.id, public_ip, created_at)
+    finish_success(inst.id, public_ip, created_at, extract_shape_config(inst))
 
 
-def launch(compute: ComputeClient, tenancy: str):
+def is_limit_try_smaller(status: int | None, code: str | None, message: str | None) -> bool:
+    text = f"{code or ''} {message or ''}".lower()
+    if code in ("LimitExceeded", "OutOfHostCapacity"):
+        return True
+    if "limit exceeded" in text or "service limit" in text:
+        return True
+    return False
+
+
+def launch(compute: ComputeClient, tenancy: str, ocpus: int, memory_gb: int):
+    if SHAPE != ALLOWED_SHAPE or not str(SHAPE).startswith("VM.Standard.A1."):
+        raise RuntimeError("Refusing to launch a non-A1 shape")
+    if (ocpus, memory_gb) not in SIZE_STEPS:
+        raise RuntimeError("Refusing to launch an unexpected shape size")
     details = LaunchInstanceDetails(
         compartment_id=tenancy,
         availability_domain=os.environ["OCI_AD"].strip(),
         display_name=DISPLAY_NAME,
         shape=SHAPE,
-        shape_config=LaunchInstanceShapeConfigDetails(ocpus=float(OCPUS), memory_in_gbs=float(MEMORY_GB)),
+        shape_config=LaunchInstanceShapeConfigDetails(ocpus=float(ocpus), memory_in_gbs=float(memory_gb)),
         source_details=InstanceSourceViaImageDetails(
             image_id=os.environ["OCI_IMAGE_OCID"].strip(),
             boot_volume_size_in_gbs=BOOT_GB,
@@ -269,7 +299,7 @@ def launch(compute: ComputeClient, tenancy: str):
 
 
 def attempt_once(compute: ComputeClient, vnet: VirtualNetworkClient, tenancy: str) -> None:
-    """One list+launch cycle. Returns on retryable/soft failure. Exits on success."""
+    """One list+launch cycle across descending A1 sizes. Returns on soft failure. Exits on success."""
     log(f"Checking for an existing non-terminated instance named {DISPLAY_NAME}")
     try:
         existing = list_existing(compute, tenancy)
@@ -289,24 +319,35 @@ def attempt_once(compute: ComputeClient, vnet: VirtualNetworkClient, tenancy: st
             maybe_error(str(exc))
         return
 
-    log(f"No existing instance. Launching {DISPLAY_NAME} shape={SHAPE} ocpus={OCPUS} memoryInGBs={MEMORY_GB} boot={BOOT_GB}GB")
-    try:
-        inst = launch(compute, tenancy)
-    except ServiceError as exc:
-        if is_retryable(exc.status, exc.code, exc.message):
-            log("Retryable capacity/limit error; will try again later.")
+    log(f"No existing instance. Trying Always Free {SHAPE} sizes in descending order")
+    for index, (ocpus, memory_gb) in enumerate(SIZE_STEPS):
+        size_msg = f"{DISPLAY_NAME} shape={SHAPE} ocpus={ocpus} memoryInGBs={memory_gb} boot={BOOT_GB}GB"
+        log(f"Launching {size_msg}")
+        print(f"::notice::Trying {SHAPE} {ocpus} OCPU / {memory_gb} GB", flush=True)
+        try:
+            inst = launch(compute, tenancy, ocpus, memory_gb)
+        except ServiceError as exc:
+            if is_retryable(exc.status, exc.code, exc.message) or is_limit_try_smaller(exc.status, exc.code, exc.message):
+                log(f"Retryable capacity/limit error for {ocpus} OCPU / {memory_gb} GB; trying the next size if any remain.")
+            else:
+                maybe_error(f"Launch failed for {ocpus} OCPU / {memory_gb} GB: status={exc.status} code={exc.code}")
+                return
+        except Exception as exc:
+            maybe_error(f"Launch failed with unexpected error: {type(exc).__name__}")
             return
-        maybe_error(f"Launch failed: status={exc.status} code={exc.code}")
-        return
-    except Exception as exc:
-        maybe_error(f"Launch failed with unexpected error: {type(exc).__name__}")
-        return
+        else:
+            log(f"Launch accepted for {ocpus} OCPU / {memory_gb} GB.")
+            try:
+                handle_existing_or_created(compute, vnet, tenancy, inst.id, "created")
+            except RuntimeError as exc:
+                maybe_error(str(exc))
+            return
 
-    log("Launch accepted.")
-    try:
-        handle_existing_or_created(compute, vnet, tenancy, inst.id, "created")
-    except RuntimeError as exc:
-        maybe_error(str(exc))
+        if index < len(SIZE_STEPS) - 1:
+            log(f"Sleeping {SIZE_GAP_SECONDS}s before the next size to avoid rate limits")
+            time.sleep(SIZE_GAP_SECONDS)
+
+    log("All A1 sizes returned a retryable error this cycle; will try again later.")
 
 
 def main() -> None:

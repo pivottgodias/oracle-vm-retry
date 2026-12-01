@@ -1,6 +1,6 @@
 # oracle-vm-retry
 
-Retries creating an Always Free ARM VM (`VM.Standard.A1.Flex`, 4 OCPU / 24 GB) when a cloud region is out of host capacity.
+Retries creating an Always Free ARM VM (`VM.Standard.A1.Flex`) when a cloud region is out of host capacity. Each attempt tries 4 OCPU / 24 GB, then 2 OCPU / 12 GB, then 1 OCPU / 6 GB, and stops at the first success. It never uses AMD Micro or any non-A1 shape.
 
 Each run loops for about 5 hours 40 minutes: one create attempt, a 5-minute sleep, then another attempt. Dependencies are installed once per run. When the window ends without a VM, the job dispatches the next run of this workflow on `main` so retries continue without depending on GitHub's `schedule` cron (kept only as a backup). On success it notifies a webhook, disables the workflow, and does not chain a further run. A concurrency group queues overlapping runs instead of cancelling them, and a run exits early if another is already in progress.
 
@@ -22,4 +22,4 @@ All account identifiers and keys live in GitHub Actions secrets. Do not put cred
 | `GROKBOT_WEBHOOK_URL` | URL to POST when the VM exists |
 | `GROKBOT_WEBHOOK_SECRET` | Bearer token for that webhook |
 
-The launch shape is hardcoded to the Always Free A1 Flex shape and is not configurable, so this workflow cannot start a paid shape.
+The launch shape is hardcoded to the Always Free A1 Flex shape (those three sizes only) and is not configurable, so this workflow cannot start a paid shape or an E2 Micro.
