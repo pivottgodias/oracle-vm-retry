@@ -30,7 +30,8 @@ DISPLAY_NAME = "vm-thomaz"
 # Always Free A1 Flex only, descending. Never E2.Micro or any non-A1 shape.
 SIZE_STEPS = ((4, 24), (2, 12), (1, 6))
 BOOT_GB = 100
-SIZE_GAP_SECONDS = 15
+SIZE_GAP_SECONDS = 5
+RATE_LIMIT_BACKOFF_SECONDS = 120
 
 REQUIRED = (
     "OCI_USER_OCID",
@@ -91,6 +92,18 @@ def is_retryable(status: int | None, code: str | None, message: str | None) -> b
     if code in ("TooManyRequests",) or "too many requests" in lowered:
         return True
     return False
+
+
+def is_rate_limited(status: int | None, code: str | None, message: str | None) -> bool:
+    if status == 429:
+        return True
+    text = f"{code or ''} {message or ''}".lower()
+    return code == "TooManyRequests" or "too many requests" in text
+
+
+def backoff_after_429() -> None:
+    log(f"Hit a rate limit (429); sleeping {RATE_LIMIT_BACKOFF_SECONDS}s before continuing")
+    time.sleep(RATE_LIMIT_BACKOFF_SECONDS)
 
 
 _last_error_post_at = 0.0
@@ -298,17 +311,21 @@ def launch(compute: ComputeClient, tenancy: str, ocpus: int, memory_gb: int):
     return compute.launch_instance(details).data
 
 
-def attempt_once(compute: ComputeClient, vnet: VirtualNetworkClient, tenancy: str) -> None:
-    """One list+launch cycle across descending A1 sizes. Returns on soft failure. Exits on success."""
+def attempt_once(compute: ComputeClient, vnet: VirtualNetworkClient, tenancy: str) -> bool:
+    """One list+launch cycle across descending A1 sizes. Returns whether a 429 backoff already ran. Exits on success."""
     log(f"Checking for an existing non-terminated instance named {DISPLAY_NAME}")
     try:
         existing = list_existing(compute, tenancy)
     except ServiceError as exc:
+        if is_rate_limited(exc.status, exc.code, exc.message):
+            log("Rate limit while listing instances.")
+            backoff_after_429()
+            return True
         if is_retryable(exc.status, exc.code, exc.message):
             log("Retryable list error (capacity/limit); will try again later.")
-            return
+            return False
         maybe_error(f"Failed to list instances: status={exc.status} code={exc.code}")
-        return
+        return False
 
     if existing:
         inst = sorted(existing, key=lambda i: i.time_created or datetime.min.replace(tzinfo=timezone.utc))[0]
@@ -317,7 +334,7 @@ def attempt_once(compute: ComputeClient, vnet: VirtualNetworkClient, tenancy: st
             handle_existing_or_created(compute, vnet, tenancy, inst.id, "existing")
         except RuntimeError as exc:
             maybe_error(str(exc))
-        return
+        return False
 
     log(f"No existing instance. Trying Always Free {SHAPE} sizes in descending order")
     for index, (ocpus, memory_gb) in enumerate(SIZE_STEPS):
@@ -327,34 +344,39 @@ def attempt_once(compute: ComputeClient, vnet: VirtualNetworkClient, tenancy: st
         try:
             inst = launch(compute, tenancy, ocpus, memory_gb)
         except ServiceError as exc:
+            if is_rate_limited(exc.status, exc.code, exc.message):
+                log(f"Rate limit launching {ocpus} OCPU / {memory_gb} GB; not trying further sizes this cycle.")
+                backoff_after_429()
+                return True
             if is_retryable(exc.status, exc.code, exc.message) or is_limit_try_smaller(exc.status, exc.code, exc.message):
                 log(f"Retryable capacity/limit error for {ocpus} OCPU / {memory_gb} GB; trying the next size if any remain.")
             else:
                 maybe_error(f"Launch failed for {ocpus} OCPU / {memory_gb} GB: status={exc.status} code={exc.code}")
-                return
+                return False
         except Exception as exc:
             maybe_error(f"Launch failed with unexpected error: {type(exc).__name__}")
-            return
+            return False
         else:
             log(f"Launch accepted for {ocpus} OCPU / {memory_gb} GB.")
             try:
                 handle_existing_or_created(compute, vnet, tenancy, inst.id, "created")
             except RuntimeError as exc:
                 maybe_error(str(exc))
-            return
+            return False
 
         if index < len(SIZE_STEPS) - 1:
             log(f"Sleeping {SIZE_GAP_SECONDS}s before the next size to avoid rate limits")
             time.sleep(SIZE_GAP_SECONDS)
 
     log("All A1 sizes returned a retryable error this cycle; will try again later.")
+    return False
 
 
 def main() -> None:
     require_env()
     tenancy = os.environ["OCI_TENANCY_OCID"].strip()
     loop_seconds = int(os.environ.get("LOOP_SECONDS", "20400"))
-    sleep_seconds = int(os.environ.get("SLEEP_SECONDS", "300"))
+    sleep_seconds = int(os.environ.get("SLEEP_SECONDS", "60"))
     started = time.monotonic()
 
     with tempfile.TemporaryDirectory(prefix="oci-cfg-") as raw_tmp:
@@ -367,13 +389,16 @@ def main() -> None:
             attempt += 1
             elapsed = time.monotonic() - started
             log(f"Attempt {attempt} (elapsed {int(elapsed)}s / {loop_seconds}s)")
-            attempt_once(compute, vnet, tenancy)
+            already_backed_off = attempt_once(compute, vnet, tenancy)
 
             elapsed = time.monotonic() - started
             remaining = loop_seconds - elapsed
             if remaining <= sleep_seconds:
                 log(f"Loop window ended after {attempt} attempt(s); next run will be chained.")
                 sys.exit(0)
+            if already_backed_off:
+                log("Skipping the regular interval; a 429 backoff just ran.")
+                continue
             log(f"Sleeping {sleep_seconds}s before the next attempt")
             time.sleep(sleep_seconds)
 

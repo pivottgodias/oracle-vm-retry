@@ -59,7 +59,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           LOOP_SECONDS: "20400"
-          SLEEP_SECONDS: "300"
+          SLEEP_SECONDS: "60"
         run: python3 scripts/retry.py
 
       - name: Chain next run
