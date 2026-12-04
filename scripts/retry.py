@@ -28,7 +28,7 @@ SHAPE = "VM.Standard.A1.Flex"
 ALLOWED_SHAPE = "VM.Standard.A1.Flex"
 DISPLAY_NAME = "vm-thomaz"
 # Always Free A1 Flex only, descending. Never E2.Micro or any non-A1 shape.
-SIZE_STEPS = ((4, 24), (2, 12), (1, 6))
+SIZE_STEPS = ((2, 12), (1, 6))
 BOOT_GB = 100
 SIZE_GAP_SECONDS = 5
 RATE_LIMIT_BACKOFF_SECONDS = 120
@@ -60,8 +60,8 @@ def require_env() -> None:
     if SHAPE != ALLOWED_SHAPE or not str(SHAPE).startswith("VM.Standard.A1."):
         log("Refusing to run: shape is not the Always Free A1 Flex shape.")
         sys.exit(1)
-    if any(ocpus <= 0 or memory <= 0 or ocpus > 4 or memory > 24 for ocpus, memory in SIZE_STEPS):
-        log("Refusing to run: a configured size is outside the Always Free A1 Flex cap (4 OCPU / 24 GB).")
+    if any(ocpus <= 0 or memory <= 0 or ocpus > 2 or memory > 12 for ocpus, memory in SIZE_STEPS):
+        log("Refusing to run: a configured size is outside the Always Free A1 Flex cap (2 OCPU / 12 GB).")
         sys.exit(1)
 
 
